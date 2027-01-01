@@ -306,9 +306,7 @@ static int cli_console_line(char *dst, u32 cap, int hidden) {
     u32 n = 0;
 
     for (;;) {
-        int k = serial_poll();
-        if (!k) k = ps2_poll();
-        if (!k) k = xhci_hid_poll();
+        int k = console_poll_key();
         if (!k) { net_poll(); hlt(); continue; }
 
         if (k == KEY_CTRL_C) { console_puts("^C\n"); return 0; }
@@ -958,9 +956,7 @@ static int cli_shell(void) {
 
     while (!done) {
         /* keys first: they are what the operator is waiting for */
-        int k = serial_poll();
-        if (!k) k = ps2_poll();
-        if (!k) k = xhci_hid_poll();
+        int k = console_poll_key();
         if (k) {
             if (cli_interactive_key(k) < 0) {
                 cli_channel_close();       /* '~.' escape: bye politely */

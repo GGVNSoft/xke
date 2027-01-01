@@ -16,6 +16,10 @@ void console_set_sink(void (*fn)(char c));
 /* keystroke input for userspace programs (their fd 0): blocks until a
  * key arrives, special keys arrive as ANSI escape sequences */
 int  console_getc(void);
+/* key code from whatever currently owns the keyboard, 0 if none */
+int  console_poll_key(void);
+void console_set_input_hook(void (*hook)(void));
+void console_push_key(int k);
 /* pop up to n queued input bytes, blocking for the first one */
 int  console_read(char *buf, int n);
 /* screen control for full-screen programs (SYS_XENO_CON suboperations):

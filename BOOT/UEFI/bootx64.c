@@ -193,7 +193,13 @@ typedef struct {
     UINT32 height;
     UINT32 pitch;
     UINT32 bpp;
+    UINT64 rsdp;           /* ACPI root pointer, 0 if the firmware gave none */
 } BOOT_INFO;
+
+typedef struct {
+    EFI_GUID VendorGuid;
+    VOID *VendorTable;
+} EFI_CONFIGURATION_TABLE;
 
 typedef struct {
     UINT32 Revision;
@@ -1028,6 +1034,46 @@ static void load_gdt(void) {
         : "rax", "memory");
 }
 
+/* ---- ACPI root pointer ---------------------------------------------
+ * The kernel needs RSDP before it can touch any ACPI table.  UEFI
+ * publishes it in the configuration table; the legacy scan covers
+ * firmware that does not.  Runs while boot services are still up. */
+static int bytes_eq(const void *a, const void *b, UINTN n) {
+    const UINT8 *x = (const UINT8 *)a, *y = (const UINT8 *)b;
+    for (UINTN i = 0; i < n; i++) if (x[i] != y[i]) return 0;
+    return 1;
+}
+
+static int rsdp_valid(const UINT8 *p) {
+    if (!p || !bytes_eq(p, "RSD PTR ", 8)) return 0;
+    UINT8 sum = 0;
+    int len = p[15] >= 2 ? 36 : 20;      /* rev 2+ carries 16 extra bytes */
+    for (int i = 0; i < len; i++) sum += p[i];
+    return sum == 0;
+}
+
+static UINT64 find_rsdp(EFI_SYSTEM_TABLE *st) {
+    static const EFI_GUID acpi20 = {0x8868e871u, 0xe4f1u, 0x11d3u,
+                                    {0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81}};
+    static const EFI_GUID acpi10 = {0xeb9d2d30u, 0x2d88u, 0x11d3u,
+                                    {0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
+    EFI_CONFIGURATION_TABLE *ct = (EFI_CONFIGURATION_TABLE *)st->ConfigurationTable;
+
+    if (ct) {
+        for (UINTN i = 0; i < st->NumberOfTableEntries; i++) {
+            if (!bytes_eq(&ct[i].VendorGuid, &acpi20, 16) &&
+                !bytes_eq(&ct[i].VendorGuid, &acpi10, 16)) continue;
+            if (rsdp_valid((const UINT8 *)ct[i].VendorTable))
+                return (UINT64)(UINTN)ct[i].VendorTable;
+        }
+    }
+    for (UINT64 a = 0xE0000; a < 0x100000; a += 16)   /* legacy BIOS areas */
+        if (rsdp_valid((const UINT8 *)a)) return a;
+    for (UINT64 a = 0x200000; a < 0x400000; a += 16)
+        if (rsdp_valid((const UINT8 *)a)) return a;
+    return 0;
+}
+
 __attribute__((used))
 EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
     if (!system_table || !system_table->BootServices) return EFI_LOAD_ERROR;
@@ -1046,6 +1092,8 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
     draw_logo();
     load_kernel();
     UINTN kernel_size = KERNEL_IMG_SIZE;     /* verified equal to the disk */
+
+    boot_info.rsdp = find_rsdp(system_table);   /* ACPI root pointer */
 
     if (exit_boot_services(image_handle) != 0) return EFI_LOAD_ERROR;
 

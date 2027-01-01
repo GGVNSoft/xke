@@ -1,4 +1,5 @@
 #include "INBV.H"
+#include "VIDEO.H"
 #include "HTTP.H"
 #include "TLS.H"
 #include "TYPES.H"
@@ -185,6 +186,10 @@ static void isr_dispatch(INT_FRAME *f) {
     }
 
     inbv_stop();                /* a crash must be visible */
+    if ((f->cs & 3) == 0) {     /* kernel fault inside a GRFX window */
+        video_redirect_off();
+        video_set_hold(0);
+    }
     kprintf("\n=== EXCEPTION ===\n");
     kprintf("vec      = 0x%02x  %s\n", (unsigned)f->vector, vec_name(f->vector));
     kprintf("err_code = 0x%04x\n", (unsigned)f->err_code);
@@ -203,6 +208,7 @@ static u64 mmap_cur = 0x2000000ULL;
 
 void reset_mmap_arena(void) { mmap_cur = 0x2000000ULL; }
 static u64 mmap_end = 0xE000000ULL;
+void syscall_set_mmap_end(u64 end) { mmap_end = end; }
 
 extern void (*net_idle_hook)(void);
 extern void console_pump(void);

@@ -10,6 +10,7 @@
 #include "STRING.H"
 #include "PIT.H"
 #include "RTC.H"
+#include "ACPI.H"
 #include "PS2.H"
 #include "FAT32.H"
 #include "ELF.H"
@@ -131,6 +132,9 @@ static const HELP_CMD HELP_CMDS[] = {
     { "about",   "about Xeno" },
     { "lspci",   "list PCI devices" },
     { "xhci",    "xHCI info" },
+    { "acpi",    "ACPI tables" },
+    { "battery", "battery status (ACPI PNP0C0A)" },
+    { "poweroff","power off via ACPI (S5)" },
     { "kbd",     "keyboard info" },
     { "mt",      "mouse test: 5s of movement logging" },
     { "msc",     "USB mass storage info (USB-MSC)" },
@@ -1925,6 +1929,16 @@ static void execute_command(char *cmd) {
     }
     else if (strcmp(cmd, "lspci") == 0)  { pci_scan(); }
     else if (strcmp(cmd, "xhci") == 0)   { xhci_dump(); }
+    else if (strcmp(cmd, "acpi") == 0)   { acpi_dump(); }
+    else if (strcmp(cmd, "battery") == 0) {
+        acpi_battery();
+        acpi_battery_dump();
+    }
+    else if (strcmp(cmd, "poweroff") == 0) {
+        console_puts("powering off...\n");
+        int rc = acpi_poweroff();
+        console_printf("poweroff failed (%d)\n", rc);
+    }
     else if (strcmp(cmd, "kbd") == 0) {
         console_printf("USB HID: %s", xhci_hid_ready() ? "ready" : "not found");
         if (xhci_hid_ready()) console_printf("  keys=%u", xhci_hid_key_count());

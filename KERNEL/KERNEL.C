@@ -29,6 +29,7 @@
 #include "NET.H"
 #include "AUTH.H"
 #include "SSHSRV.H"
+#include "ACPI.H"
 
 typedef struct {
     u64 fb_addr;
@@ -36,6 +37,7 @@ typedef struct {
     u32 height;
     u32 pitch;
     u32 bpp;
+    u64 rsdp;           /* ACPI root pointer from the loader */
 } BOOT_INFO;
 
 void kernel_main(BOOT_INFO *info);
@@ -597,6 +599,15 @@ void kernel_main(BOOT_INFO *info) {
     log_info("PCI scan");
     pci_scan();
     log_ok("PCI scan done");
+
+    log_progress_start("ACPI tables");
+    {
+        int arc = acpi_init(info ? info->rsdp : 0);
+        if (arc == 0) log_progress_ok("ACPI ready");
+        else log_progress_fail("ACPI tables",
+                               arc == -1 ? "RSDP not found"
+                               : arc == -2 ? "FADT not found" : "no PM1a_CNT");
+    }
 
 
     log_progress_start("xHCI init");
