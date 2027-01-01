@@ -1,4 +1,5 @@
 #include "SSHCLI.H"
+#include "VERSION.H"
 #include "SSHPKT.H"
 #include "USRAUTH.H"
 #include "ED25519.H"
@@ -53,7 +54,7 @@
 #define MSG_CHANNEL_SUCCESS           99
 #define MSG_CHANNEL_FAILURE          100
 
-#define CLI_LOCAL_ID    "SSH-2.0-Xeno_1.0"   /* V_C, no CR/LF */
+#define CLI_LOCAL_ID    "SSH-2.0-Xeno_" XENO_VERSION   /* V_C, no CR/LF */
 #define CLI_TIMEOUT     30000u       /* ms for one read during kex/auth */
 #define CLI_WIN         65536u       /* receive window we advertise */
 #define CLI_MSS         1408u        /* largest payload we can reassemble */
@@ -305,7 +306,9 @@ static int cli_console_line(char *dst, u32 cap, int hidden) {
     u32 n = 0;
 
     for (;;) {
-        int k = console_poll_key();
+        int k = serial_poll();
+        if (!k) k = ps2_poll();
+        if (!k) k = xhci_hid_poll();
         if (!k) { net_poll(); hlt(); continue; }
 
         if (k == KEY_CTRL_C) { console_puts("^C\n"); return 0; }
@@ -955,7 +958,9 @@ static int cli_shell(void) {
 
     while (!done) {
         /* keys first: they are what the operator is waiting for */
-        int k = console_poll_key();
+        int k = serial_poll();
+        if (!k) k = ps2_poll();
+        if (!k) k = xhci_hid_poll();
         if (k) {
             if (cli_interactive_key(k) < 0) {
                 cli_channel_close();       /* '~.' escape: bye politely */

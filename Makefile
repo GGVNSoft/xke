@@ -92,7 +92,6 @@ C_SRCS = \
     UI/WM.C \
     UI/GRFX.C \
     UI/GRFXAPP.C \
-    UI/GRFXDESK.C \
     LIB/QOI.C \
     UI/EXPLORER.C \
     UI/G0VLOGON.C \

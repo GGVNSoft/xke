@@ -105,40 +105,6 @@ static void inq_push_key(int k) {
     }
 }
 
-/* while a program runs in a GRFX window the desktop owns the devices: it
- * is called here to stay alive and pushes the keys meant for the program */
-static void (*input_hook)(void);
-static u16 rawq[64];
-static u32 raw_head, raw_tail;
-
-void console_set_input_hook(void (*hook)(void)) {
-    input_hook = hook;
-    raw_head = raw_tail = 0;
-    inq_head = inq_tail = 0;
-}
-
-void console_push_key(int k) {
-    u32 next = (raw_head + 1) % 64;
-    if (next == raw_tail) return;
-    rawq[raw_head] = (u16)k;
-    raw_head = next;
-}
-
-/* next key code, 0 if none */
-int console_poll_key(void) {
-    if (input_hook) {
-        input_hook();
-        if (raw_tail == raw_head) return 0;
-        int k = rawq[raw_tail];
-        raw_tail = (raw_tail + 1) % 64;
-        return k;
-    }
-    int k = serial_poll();
-    if (k == 0) k = ps2_poll();
-    if (k == 0) k = xhci_hid_poll();
-    return k;
-}
-
 int console_getc(void) {
     for (;;) {
         while (inq_tail != inq_head) {
@@ -149,7 +115,9 @@ int console_getc(void) {
             inq_tail = (inq_tail + 1) % INQ_SIZE;
             return (int)b;
         }
-        int k = console_poll_key();
+        int k = serial_poll();
+        if (k == 0) k = ps2_poll();
+        if (k == 0) k = xhci_hid_poll();
         if (k == 0) { net_poll(); hlt(); continue; }
         inq_push_key(k);
     }
@@ -158,7 +126,9 @@ int console_getc(void) {
 /* move whatever the keyboards hold into the program's input queue */
 void console_pump(void) {
     for (int i = 0; i < 32; i++) {
-        int k = console_poll_key();
+        int k = serial_poll();
+        if (k == 0) k = ps2_poll();
+        if (k == 0) k = xhci_hid_poll();
         if (k == 0) break;
         inq_push_key(k);
     }

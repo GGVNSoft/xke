@@ -6,8 +6,6 @@
 #include "CONSOLE.H"
 #include "XHCI_HID.H"
 #include "PIT.H"
-#include "VIDEO.H"
-#include "ELF.H"
 #include "STRING.H"
 #include "STDIO.H"
 
@@ -70,10 +68,36 @@ static void list_cb(const FAT32_DIRENT *e, void *ctx) {
 }
 
 static void list_dir(const char *path) {
-    if (gx_noio || !strcmp(listed, path)) return;
+    if (!strcmp(listed, path)) return;
     nentries = 0;
     if (fat32_mounted()) fat32_list(path, list_cb, 0);
     strncpy(listed, path, sizeof(listed) - 1);
+}
+
+static int ends_with(const char *s, const char *ext) {
+    u32 a = (u32)strlen(s), b = (u32)strlen(ext);
+    if (a < b) return 0;
+    for (u32 i = 0; i < b; i++)
+        if ((s[a - b + i] | 32) != (ext[i] | 32)) return 0;
+    return 1;
+}
+
+static int is_text(const char *n) {
+    static const char *const ext[] = { ".txt", ".ini", ".c", ".h", ".asm", ".md", ".inc", ".log", ".cfg", ".s" };
+    for (int i = 0; i < 10; i++)
+        if (ends_with(n, ext[i])) return 1;
+    return 0;
+}
+
+static const char *file_icon(const entry_t *e) {
+    if (e->dir) return "FOLDER";
+    if (ends_with(e->name, ".qoi") || ends_with(e->name, ".bmp")) return "IMAGE";
+    if (ends_with(e->name, ".zip")) return "ZIP";
+    if (ends_with(e->name, ".elf") || ends_with(e->name, ".bin")) return "PACKAGE";
+    if (ends_with(e->name, ".c") || ends_with(e->name, ".h") || ends_with(e->name, ".asm"))
+        return "SOURCE";
+    if (is_text(e->name)) return "TEXT";
+    return "FILE";
 }
 
 #define ROW_H 28
@@ -81,16 +105,6 @@ static void list_dir(const char *path) {
 static rect_t files_list(rect_t b) {
     return (rect_t){ b.x, b.y + 30, b.w, b.h - 30 };
 }
-
-static int marked(const win_t *w, int i) { return (w->mark[i >> 3] >> (i & 7)) & 1; }
-
-static void mark_range(win_t *w, int a, int b) {
-    memset(w->mark, 0, sizeof(w->mark));
-    if (a > b) { int t = a; a = b; b = t; }
-    for (int i = a < 0 ? 0 : a; i <= b && i < nentries; i++) w->mark[i >> 3] |= (u8)(1 << (i & 7));
-}
-
-void gx_files_changed(void) { listed[0] = 0; }
 
 static void files_draw(win_t *w, rect_t b) {
     list_dir(w->path);
@@ -105,9 +119,9 @@ static void files_draw(win_t *w, rect_t b) {
     for (int i = 0; i <= rows && w->scroll + i < nentries; i++) {
         const entry_t *e = &entries[w->scroll + i];
         int y = l.y + i * ROW_H;
-        int sel = marked(w, w->scroll + i);
+        int sel = w->scroll + i == w->sel;
         if (sel) g_fill(l.x, y, l.w - SB, ROW_H, gcfg.style ? 0x3A80D0 : 0x000080);
-        g_icon(l.x + 4, y + 2, 24, gx_file_icon(e->name, e->dir));
+        g_icon(l.x + 4, y + 2, 24, file_icon(e));
         g_text(l.x + 36, y + (ROW_H - g_fh) / 2, e->name, sel ? PAPER : INK, l.w - 140);
         if (!e->dir) {
             char s[24];
@@ -128,180 +142,111 @@ static void go_up(win_t *w) {
     w->path[n > 0 ? n : 1] = 0;
     w->scroll = 0;
     w->sel = -1;
-    memset(w->mark, 0, sizeof(w->mark));
 }
 
 static void open_entry(win_t *w, const entry_t *e) {
     char full[256];
-    gx_join(full, sizeof(full), w->path, e->name);
+    snprintf(full, sizeof(full), "%s%s%s", w->path, w->path[1] ? "/" : "", e->name);
     if (e->dir) {
         strncpy(w->path, full, sizeof(w->path) - 1);
         w->scroll = 0;
         w->sel = -1;
-        memset(w->mark, 0, sizeof(w->mark));
-    } else gx_open_path(full, 0);
+    } else if (ends_with(e->name, ".qoi")) grfx_open(APP_IMAGE, full);
+    else if (is_text(e->name)) grfx_open(APP_TEXT, full);
 }
 
-static void ctx_from_window(win_t *w) {
-    ctx_begin(w->path);
-    for (int i = 0; i < nentries; i++)
-        if (marked(w, i)) {
-            char full[256];
-            gx_join(full, sizeof(full), w->path, entries[i].name);
-            ctx_add(full, entries[i].dir);
-        }
+/* ---------- terminal --------------------------------------------------- */
+#define T_LINES 300
+#define T_COLS  200
+static char tlines[T_LINES][T_COLS];
+static int tcount = 1, tpos;            /* tpos: bytes in the last line */
+static char tinput[128];
+static int tesc;
+
+static char *tline(int i) { return tlines[i % T_LINES]; }
+
+static void term_newline(void) {
+    tcount++;
+    tpos = 0;
+    tline(tcount - 1)[0] = 0;
 }
 
-/* ---------- terminal ----------------------------------------------------
- * The window is a real console: output, colours, cursor movement and input
- * are the kernel console's own, only its screen is this buffer. So every
- * command and program runs here, full screen editors included. */
-#define TERM_W 736
-#define TERM_H 456
-static u32 *const surf = (u32 *)0x0DC00000ULL;     /* see GRFX.C */
-static int term_w, term_h, term_started, busy;
-static u32 t_cx, t_cy, t_fg = 0xD8D8D8, t_bg = 0x0C0C0C;
-static u32 c_cx, c_cy, c_fg, c_bg;
-static char tinput[160];
-static char q_elf[256], q_arg[256];
-static int queued;                                  /* 1 command, 2 program */
-
-int term_busy(void) { return busy; }
-
-static void on_output(void) { grfx_yield(0); }
-
-static void surface_on(void)  { video_redirect(surf, (u32)term_w, (u32)term_h, on_output); }
-
-/* switch the console between the real screen and the window */
-static void term_enter(void) {
-    c_cx = console_get_x(); c_cy = console_get_y();
-    c_fg = console_get_fg(); c_bg = console_get_bg();
-    surface_on();
-    console_set_cursor(t_cx, t_cy);
-    console_set_fg(t_fg);
-    console_set_bg(t_bg);
+static void term_putc(char c) {
+    if (tesc) {                                 /* drop ANSI sequences */
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) tesc = 0;
+        return;
+    }
+    if (c == 0x1B) { tesc = 1; return; }
+    if (c == '\n') { term_newline(); return; }
+    if (c == '\r') return;
+    if (c == '\b') { if (tpos) tline(tcount - 1)[--tpos] = 0; return; }
+    if (c == '\t') c = ' ';
+    if (tpos >= T_COLS - 1) term_newline();
+    char *l = tline(tcount - 1);
+    l[tpos++] = c;
+    l[tpos] = 0;
 }
 
-static void term_leave(void) {
-    t_cx = console_get_x(); t_cy = console_get_y();
-    t_fg = console_get_fg(); t_bg = console_get_bg();
-    video_redirect_off();
-    console_set_cursor(c_cx, c_cy);
-    console_set_fg(c_fg);
-    console_set_bg(c_bg);
-}
+static void term_print(const char *s) { while (*s) term_putc(*s++); }
 
-static void prompt(void) {
-    u32 fg = console_get_fg();
-    if (console_get_x()) console_putc('\n');
-    console_set_fg(0x60E060);
-    console_puts("> ");
-    console_set_fg(fg);
-}
-
-static void term_start(void) {
-    if (term_started) return;
-    term_w = TERM_W / g_fw * g_fw;
-    term_h = TERM_H / g_fh * g_fh;
-    term_started = 1;
-    term_enter();
-    console_clear();
-    console_puts("Xeno terminal. Programs run here; Ctrl+C is the close button.\n");
-    prompt();
-    term_leave();
-}
-
-void term_reset(void) {
-    term_started = busy = queued = 0;
+static void term_run(void) {
+    char cmd[128], word[16];
+    int n = 0;
+    strncpy(cmd, tinput, sizeof(cmd) - 1);
+    cmd[sizeof(cmd) - 1] = 0;
+    term_print("> ");
+    term_print(tinput);
+    term_print("\n");
     tinput[0] = 0;
-    t_fg = 0xD8D8D8;
-    t_bg = 0x0C0C0C;
-}
-
-/* a program waits for a key: the desktop gets its full turn */
-static void on_input_wait(void) {
-    video_redirect_off();
-    grfx_yield(1);
-    surface_on();
-}
-
-void term_queue(const char *elf, const char *arg) {
-    term_start();
-    strncpy(q_elf, elf, sizeof(q_elf) - 1);
-    strncpy(q_arg, arg ? arg : "", sizeof(q_arg) - 1);
-    queued = 2;
-}
-
-void term_pending(void) {
-    if (!queued || busy) return;
-    int kind = queued;
-    queued = 0;
-    busy = 1;
-    term_enter();
-    console_set_input_hook(on_input_wait);
-    if (kind == 2) {
-        static char prog[256], arg[256];
-        static char *argv[3];
-        strncpy(prog, q_elf, sizeof(prog) - 1);
-        strncpy(arg, q_arg, sizeof(arg) - 1);
-        argv[0] = prog;
-        argv[1] = arg[0] ? arg : 0;
-        argv[2] = 0;
-        console_printf("%s %s\n", prog, arg);
-        int rc = elf_load_and_run_args(prog, arg[0] ? 2 : 1, argv);
-        console_set_bg(0x0C0C0C);                   /* programs may leave theirs */
-        console_set_fg(0xD8D8D8);
-        if (rc < 0) console_printf("cannot run it (%d)\n", rc);
-        else console_printf("\n[finished, %d]\n", rc);
-    } else {
-        static char cmd[256];
-        strncpy(cmd, q_elf, sizeof(cmd) - 1);
-        shell_exec(cmd);
-    }
-    console_set_input_hook(0);
-    prompt();
-    term_leave();
-    busy = 0;
-    gx_files_changed();                             /* it may have changed files */
-    desk_reload();
-}
-
-static void term_key(int key) {
-    if (busy || queued) return;
-    int n = (int)strlen(tinput);
-    term_enter();
-    if (key == '\n' || key == '\r') {
-        console_putc('\n');
-        if (!strcmp(tinput, "wm"))
-            console_puts("wm is a separate desktop: leave GRFX to start it.\n");
-        else if (n) {
-            strncpy(q_elf, tinput, sizeof(q_elf) - 1);
-            queued = 1;
+    while (cmd[n] && cmd[n] != ' ' && n < 15) { word[n] = cmd[n]; n++; }
+    word[n] = 0;
+    if (!n) return;
+    if (!strcmp(word, "clear")) { tcount = 1; tpos = 0; tline(0)[0] = 0; return; }
+    /* these take over the whole screen or wait for keys on the console */
+    static const char *const full[] = { "grfx", "grafix", "wm", "xedit", "edit", "xfw", "xcp", "run", "ssh" };
+    for (int i = 0; i < 9; i++)
+        if (!strcmp(word, full[i])) {
+            term_print("This needs the full screen: use Start -> Exit to console.\n");
+            return;
         }
-        tinput[0] = 0;
-        if (!queued) prompt();
-    } else if (key == '\b' || key == 127) {
-        if (n) { tinput[n - 1] = 0; console_putc('\b'); }
-    } else if (key >= 32 && key < 127 && n < (int)sizeof(tinput) - 1) {
-        tinput[n] = (char)key;
-        tinput[n + 1] = 0;
-        console_putc((char)key);
-    }
-    term_leave();
+    console_set_sink(term_putc);
+    shell_exec(cmd);
+    console_set_sink(0);
+    listed[0] = 0;                      /* the command may change files */
+    if (tpos) term_newline();
 }
 
 static void term_draw(rect_t b, int active) {
-    term_start();
     g_fill(b.x, b.y, b.w, b.h, 0x0C0C0C);
-    rect_t old;
-    if (g_clip_push(b.x + 4, b.y + 4, b.w - 8, b.h - 8, &old)) {
-        g_image_opaque(b.x + 4, b.y + 4, term_w, term_h, surf);
-        /* while redirected the live cursor is in the console, else saved */
-        int x = (int)(video_is_redirected() || busy ? console_get_x() : t_cx);
-        int y = (int)(video_is_redirected() || busy ? console_get_y() : t_cy);
-        if (active) g_fill(b.x + 4 + x, b.y + 4 + y + g_fh - 3, g_fw, 2, 0xFFFFFF);
+    int rows = (b.h - 8) / g_fh - 1, cols = (b.w - 8) / g_fw;
+    if (rows < 1 || cols < 4) return;
+    /* count wrapped screen rows from the bottom */
+    int first = tcount - (tpos ? 0 : 1), used = 0;
+    while (first > 0 && first > tcount - T_LINES) {
+        int len = (int)strlen(tline(first - 1));
+        int need = len ? (len + cols - 1) / cols : 1;
+        if (used + need > rows) break;
+        used += need;
+        first--;
     }
-    g_clip_pop(&old);
+    int y = b.y + 4;
+    for (int i = first; i < tcount - (tpos ? 0 : 1); i++) {
+        const char *s = tline(i);
+        do {
+            char part[T_COLS];
+            int n = 0;
+            while (s[n] && n < cols) { part[n] = s[n]; n++; }
+            part[n] = 0;
+            g_text(b.x + 4, y, part, 0xD0D0D0, b.w - 8);
+            y += g_fh;
+            s += n;
+        } while (*s);
+    }
+    int len = (int)strlen(tinput);
+    const char *tail = len > cols - 3 ? tinput + len - (cols - 3) : tinput;
+    int x = g_text(b.x + 4, y, "> ", 0x60E060, b.w - 8);
+    x = g_text(x, y, tail, PAPER, b.w - 8);
+    if (active) g_fill(x, y + g_fh - 3, g_fw, 2, PAPER);
 }
 
 /* ---------- icon gallery ------------------------------------------------ */
@@ -312,13 +257,13 @@ static int nnames, names_style = -1;
 static void names_cb(const FAT32_DIRENT *e, void *ctx) {
     (void)ctx;
     int n = (int)strlen(e->name) - 4;
-    if (e->is_dir || nnames >= MAX_NAMES || n < 1 || n > 15 || !gx_ends_with(e->name, ".qoi")) return;
+    if (e->is_dir || nnames >= MAX_NAMES || n < 1 || n > 15 || !ends_with(e->name, ".qoi")) return;
     memcpy(names[nnames], e->name, (u32)n);
     names[nnames++][n] = 0;
 }
 
 static void icons_load(void) {
-    if (gx_noio || names_style == gcfg.style) return;
+    if (names_style == gcfg.style) return;
     nnames = 0;
     fat32_list(gcfg.style ? "/SYSX/MEDIA/ICONS/2009" : "/SYSX/MEDIA/ICONS/1995", names_cb, 0);
     names_style = gcfg.style;
@@ -396,7 +341,7 @@ static char text_path[256];
 static u32 text_len;
 
 static void text_load(const char *path) {
-    if (gx_noio || !strcmp(text_path, path)) return;
+    if (!strcmp(text_path, path)) return;
     text_len = 0;
     fat32_read_file(path, (u8 *)text, TEXT_CAP - 1, &text_len);
     if (text_len >= TEXT_CAP) text_len = TEXT_CAP - 1;
@@ -444,7 +389,7 @@ static void pic_row(void *ctx, u32 y, const u32 *row) {
 }
 
 static void pic_load(const char *path, int bw, int bh) {
-    if (gx_noio || (!strcmp(pic_path, path) && bw == pic_bw && bh == pic_bh)) return;
+    if (!strcmp(pic_path, path) && bw == pic_bw && bh == pic_bh) return;
     strncpy(pic_path, path, sizeof(pic_path) - 1);
     pic_bw = bw;
     pic_bh = bh;
@@ -474,7 +419,7 @@ static void image_draw(win_t *w, rect_t b) {
 
 /* ---------- dispatch ------------------------------------------------------- */
 void app_opened(win_t *w) {
-    w->sel = w->anchor = -1;
+    w->sel = -1;
     if (w->app == APP_FILES) listed[0] = 0;
     if (w->app == APP_TEXT) text_path[0] = 0;
     if (w->app == APP_IMAGE) pic_path[0] = 0;
@@ -499,19 +444,15 @@ void app_draw(win_t *w, rect_t b, int active) {
     }
 }
 
-void app_click(win_t *w, rect_t b, int mx, int my, int dbl) {
+void app_click(win_t *w, rect_t b, int mx, int my) {
     if (w->app == APP_FILES) {
         list_dir(w->path);
         rect_t l = files_list(b);
-        w->anchor = -1;
         if (my < l.y) {
             if (mx < b.x + 56) go_up(w);
         } else if (!scroll_click(w, l, mx, my, l.h / ROW_H)) {
             int i = w->scroll + (my - l.y) / ROW_H;
-            if (i >= nentries) { memset(w->mark, 0, sizeof(w->mark)); w->sel = -1; w->anchor = i; return; }
-            w->sel = w->anchor = i;
-            mark_range(w, i, i);
-            if (dbl) { w->anchor = -1; open_entry(w, &entries[i]); }
+            if (i < nentries) { w->sel = i; open_entry(w, &entries[i]); }
         }
     } else if (w->app == APP_ICONS) {
         scroll_click(w, b, mx, my, b.h / CELL_H);
@@ -522,33 +463,17 @@ void app_click(win_t *w, rect_t b, int mx, int my, int dbl) {
     }
 }
 
-/* drag over the rows of a folder selects a range */
-void app_drag(win_t *w, rect_t b, int mx, int my) {
-    (void)mx;
-    if (w->app != APP_FILES || w->anchor < 0) return;
-    list_dir(w->path);
-    rect_t l = files_list(b);
-    int i = w->scroll + (my < l.y ? 0 : (my - l.y) / ROW_H);
-    if (w->anchor >= nentries && i >= nentries) return;
-    mark_range(w, w->anchor, i);
-}
-
-void app_context(win_t *w, rect_t b, int mx, int my) {
-    if (w->app != APP_FILES) return;
-    list_dir(w->path);
-    rect_t l = files_list(b);
-    int i = my >= l.y ? w->scroll + (my - l.y) / ROW_H : -1;
-    if (i >= 0 && i < nentries) {
-        if (!marked(w, i)) mark_range(w, i, i);
-        w->sel = i;
-    } else memset(w->mark, 0, sizeof(w->mark));
-    ctx_from_window(w);
-    ctx_popup(mx, my);
-}
-
 void app_key(win_t *w, rect_t b, int key) {
     if (w->app == APP_TERM) {
-        term_key(key);
+        int n = (int)strlen(tinput);
+        if (key == '\n' || key == '\r') {
+            grfx_present();                     /* show what is running */
+            term_run();
+        } else if (key == '\b' || key == 127) { if (n) tinput[n - 1] = 0; }
+        else if (key >= 32 && key < 127 && n < (int)sizeof(tinput) - 1) {
+            tinput[n] = (char)key;
+            tinput[n + 1] = 0;
+        }
     } else if (w->app == APP_TEXT) {
         scroll_key(w, key, (b.h - 8) / g_fh);
     } else if (w->app == APP_ICONS) {
@@ -557,9 +482,8 @@ void app_key(win_t *w, rect_t b, int key) {
         list_dir(w->path);
         int rows = files_list(b).h / ROW_H;
         if (key == '\b') go_up(w);
-        else if (key == KEY_UP && w->sel > 0) mark_range(w, w->sel - 1, w->sel - 1), w->sel--;
-        else if (key == KEY_DOWN && w->sel < nentries - 1) mark_range(w, w->sel + 1, w->sel + 1), w->sel++;
-        else if (key == KEY_DEL) { ctx_from_window(w); overlay_delete(); }
+        else if (key == KEY_UP && w->sel > 0) w->sel--;
+        else if (key == KEY_DOWN && w->sel < nentries - 1) w->sel++;
         else if ((key == '\n' || key == '\r') && w->sel >= 0 && w->sel < nentries)
             open_entry(w, &entries[w->sel]);
         if (w->sel >= 0 && w->sel < w->scroll) w->scroll = w->sel;

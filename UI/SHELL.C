@@ -1,4 +1,5 @@
 #include "SHELL.H"
+#include "VERSION.H"
 #include "CONSOLE.H"
 #include "VIDEO.H"
 #include "SERIAL.H"
@@ -1918,7 +1919,7 @@ static void execute_command(char *cmd) {
     else if (strcmp(cmd, "font") == 0)  { cmd_font(args); }
     else if (strcmp(cmd, "grfx") == 0 || strcmp(cmd, "grafix") == 0) { cmd_grfx(); }
     else if (strcmp(cmd, "about") == 0) {
-        console_print_markup("**Xeno**\n");
+        console_print_markup("**Xeno** " XENO_VERSION "\n");
         console_print_markup("x86-64 OS: UEFI GOP -> Long Mode -> IDT -> PCI -> xHCI -> HID -> shell.\n");
         console_print_markup("Built with FASM and GCC, running on QEMU.\n");
     }

@@ -1,4 +1,5 @@
 #include "HTTP.H"
+#include "VERSION.H"
 #include "DNS.H"
 #include "NET.H"
 #include "PIT.H"
@@ -125,7 +126,7 @@ int http_get_port_cb(const char *host, const char *path, u16 port, u8 *out,
   p = append_str(req, p, sizeof(req), " HTTP/1.0\r\nHost: ");
   p = append_str(req, p, sizeof(req), host);
   p = append_str(req, p, sizeof(req),
-                 "\r\nUser-Agent: Xeno/1.0\r\nConnection: close\r\n\r\n");
+                 "\r\nUser-Agent: Xeno/" XENO_VERSION "\r\nConnection: close\r\n\r\n");
   if (tcp_send(sock, (const u8 *)req, (u32)p) < 0) {
     tcp_close(sock);
     return -5;
@@ -218,7 +219,7 @@ static int http_https_get_cb(const char *host, const char *path, u16 port,
   p = append_str(req, p, sizeof(req), path);
   p = append_str(req, p, sizeof(req), " HTTP/1.0\r\nHost: ");
   p = append_str(req, p, sizeof(req), host);
-  p = append_str(req, p, sizeof(req), "\r\nUser-Agent: Xeno/1.0\r\nConnection: close\r\n\r\n");
+  p = append_str(req, p, sizeof(req), "\r\nUser-Agent: Xeno/" XENO_VERSION "\r\nConnection: close\r\n\r\n");
   if (tls_send(tls, (const u8 *)req, (u32)p) < 0) {
     tls_close(tls, 1);
     tcp_close(sock);
@@ -374,7 +375,7 @@ int http_request(xeno_http_req_t *r) {
   p = append_str(head, p, max, u.path);
   p = append_str(head, p, max, " HTTP/1.0\r\nHost: ");
   p = append_str(head, p, max, u.host);
-  p = append_str(head, p, max, "\r\nUser-Agent: Xeno/1.0\r\nConnection: close\r\n");
+  p = append_str(head, p, max, "\r\nUser-Agent: Xeno/" XENO_VERSION "\r\nConnection: close\r\n");
   if (tok) {
     p = append_str(head, p, max, "Authorization: Bearer ");
     p = append_str(head, p, max, tok);

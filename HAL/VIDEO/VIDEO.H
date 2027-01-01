@@ -40,13 +40,6 @@ u8   psf_ascii_glyph(u8 c);
 void video_mark_dirty(u32 x0, u32 y0, u32 x1, u32 y1);
 void video_set_back_buffer(u8 *back);
 void video_flip(void);
-/* draw into `surface` (w x h, 32 bpp) until redirect_off; on_flip runs
- * wherever the screen would have been updated */
-void video_redirect(u32 *surface, u32 w, u32 h, void (*on_flip)(void));
-void video_redirect_off(void);
-int  video_is_redirected(void);
-void video_redirect_suspend(void);
-void video_redirect_resume(void);
 void video_set_hold(int hold);   /* 1: draw off screen only */
 int  video_is_double_buffered(void);
 void video_clear_line(u32 y, u32 h, u32 color);

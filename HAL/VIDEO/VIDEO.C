@@ -8,10 +8,6 @@ static u32        bytes_per_px;
 static u8 *fb_target;
 static u8 *fb_back = 0;
 static int double_buffered = 0;
-static VIDEO_INFO screen_vid;
-static u8 *screen_target;
-static int screen_double, redirected;
-static void (*redirect_flip)(void);
 
 
 #define DIRTY_MAX 32
@@ -257,10 +253,6 @@ void video_set_hold(int hold) {
 }
 
 void video_flip(void) {
-    if (redirected) {
-        if (redirect_flip) redirect_flip();
-        return;
-    }
     if (held || !double_buffered || !fb_back) return;
     u32 P = vid.pitch;
     u32 bpp = bytes_per_px;
@@ -378,56 +370,4 @@ const u8 *video_glyph_rows(u32 g, u32 *bytes_per_row) {
     if (!font.glyph_data || g >= font.num_glyphs) return 0;
     *bytes_per_row = font.row_bytes;
     return font.glyph_data + (u64)g * font.glyph_bytes;
-}
-
-/* ---- redirection: GRFX gives the console a window as its screen ------- */
-
-void video_redirect(u32 *surface, u32 w, u32 h, void (*on_flip)(void)) {
-    if (redirected) return;
-    screen_vid = vid;
-    screen_target = fb_target;
-    screen_double = double_buffered;
-    vid.fb_addr = (u64)surface;
-    vid.width = w;
-    vid.height = h;
-    vid.pitch = w * 4;
-    fb_target = (u8 *)surface;
-    double_buffered = 0;
-    redirect_flip = on_flip;
-    redirected = 1;
-}
-
-void video_redirect_off(void) {
-    if (!redirected) return;
-    vid = screen_vid;
-    fb_target = screen_target;
-    double_buffered = screen_double;
-    redirected = 0;
-}
-
-int video_is_redirected(void) { return redirected; }
-
-/* step out to draw on the real screen and back into the same window */
-static VIDEO_INFO parked_vid;
-static u8 *parked_target;
-static int parked;
-
-void video_redirect_suspend(void) {
-    if (!redirected) return;
-    parked_vid = vid;
-    parked_target = fb_target;
-    parked = 1;
-    video_redirect_off();
-}
-
-void video_redirect_resume(void) {
-    if (!parked) return;
-    screen_vid = vid;
-    screen_target = fb_target;
-    screen_double = double_buffered;
-    vid = parked_vid;
-    fb_target = parked_target;
-    double_buffered = 0;
-    redirected = 1;
-    parked = 0;
 }

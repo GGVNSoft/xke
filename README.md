@@ -1,5 +1,7 @@
 # Xeno
 
+![version](https://img.shields.io/badge/version-1.0.1-blue)
+
 **Xeno** — small x86-64 operating-system tree. It starts from the perfectly
 small **microXKE QOSv2** core and removes generated disk images, object files,
 backups, duplicate drivers, and shell test clutter.
@@ -8,6 +10,19 @@ Xeno has only an **x86-64** kernel. Kernel, drivers, filesystem, runtime, and
 applications are built for 64-bit; there is no separate legacy 32-bit operating
 system or alternative architecture build. Boot is **UEFI x64**, not a real-mode
 or protected-mode BIOS loader.
+
+## Version
+
+**1.0.1** — the shell reports it in `about`, HTTP sends
+`User-Agent: Xeno/1.0.1`, SSH identifies as `SSH-2.0-Xeno_1.0.1`, and the
+release is tagged `v1.0.1`. The number lives in `INCLUDE/VERSION.H`.
+
+Release 1.0.1 is the *real hardware* release: the xHCI registers are now
+mapped uncached (they were write-back, so the first command never reached the
+controller and the USB stack looked dead), ports and hub children are
+rescanned after the boot walk for devices that are still powering up, and
+mass storage is brought up patiently, with retries and a serial trace that
+names the step which stopped answering.
 
 ## Build
 

@@ -37,3 +37,6 @@ serial.log
 .DS_Store
 Thumbs.db
 __pycache__/
+
+# host-side package tool, not part of the build
+TOOLS/XPKG.PY

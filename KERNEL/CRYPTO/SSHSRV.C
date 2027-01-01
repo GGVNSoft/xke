@@ -1,4 +1,5 @@
 #include "SSHSRV.H"
+#include "VERSION.H"
 #include "SSHPKT.H"
 #include "USRAUTH.H"
 #include "ED25519.H"
@@ -46,7 +47,7 @@
 #define MSG_CHANNEL_SUCCESS    99
 #define MSG_CHANNEL_FAILURE   100
 
-#define SSRV_LOCAL_ID   "SSH-2.0-Xeno_1.0"  /* V_S, no CR/LF */
+#define SSRV_LOCAL_ID   "SSH-2.0-Xeno_" XENO_VERSION  /* V_S, no CR/LF */
 #define SSRV_TIMEOUT    30000u      /* ms for one read or accept phase */
 #define SSRV_ACCEPT_TO  120000u     /* ms for the client to connect */
 #define SSRV_RD_CAP     2048        /* stream reassembly buffer */

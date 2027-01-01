@@ -355,11 +355,15 @@ static int usb_probe_node(u8 root_port, u8 speed, const u8 *path, u8 depth,
     /* A mass storage function - a stick, on a root port or behind a
      * hub: keep the slot and hand the configuration to the BOT driver.
      * The old separate storage pass re-addressed root ports only, so a
-     * stick sitting behind a hub was never claimed. */
-    if (msc_bind(s, usb_cfg, want) == 0) return 0;   /* USBMSC owns it */
-
+     * stick sitting behind a hub was never claimed.  -2 means the stick
+     * is there but would not answer - no capacity yet, still powering
+     * up - so the port is reported failed and the rescan gives it
+     * another go, the way a keyboard that missed its first Configure
+     * Endpoint does.  -1 means there is no storage function at all. */
+    int msc = msc_bind(s, usb_cfg, want);
+    if (msc == 0) return 0;               /* USBMSC owns it */
     xhci_disable_slot(s);
-    return 0;
+    return msc == -2 ? -1 : 0;
 }
 
 /* Reset one child port of a hub and address whatever is on it: shared

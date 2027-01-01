@@ -23,8 +23,6 @@
 #include "NET.H"
 #include "IO.H"
 
-extern void syscall_set_mmap_end(u64 end);
-
 /* Fixed regions in free RAM, used only while the desktop runs. The console
  * back buffer (0x800000) and user programs (0x400000) stay untouched. */
 #define BACK_ADDR   0x08000000ULL   /* 33 MB: composed screen      */
@@ -37,15 +35,9 @@ extern void syscall_set_mmap_end(u64 end);
 #define MAX_PIXELS  (3840u * 2160u)
 
 #define MAX_WINS 8
-#define MENU_ITEMS 8
+#define MENU_ITEMS 7
 
 grfx_cfg_t gcfg = { 1, 1 };
-int gx_noio;
-static int icon_missed;                 /* repaint once disk access is allowed */
-static int desk_focus = 1;
-static int app_dragging = -1;
-static u64 click_at;
-static int click_x = -99, click_y = -99;
 int g_sw, g_sh, g_fw, g_fh;
 
 static u32 *const back = (u32 *)BACK_ADDR;
@@ -158,13 +150,6 @@ void g_image(int x, int y, int w, int h, const u32 *src) {
     }
 }
 
-void g_image_opaque(int x, int y, int w, int h, const u32 *src) {
-    int cx = x, cy = y, cw = w, ch = h;
-    if (!clipped(&cx, &cy, &cw, &ch)) return;
-    for (int j = 0; j < ch; j++)
-        memcpy(back + (u64)(cy + j) * g_sw + cx, src + (u64)(cy - y + j) * w + (cx - x), (u32)cw * 4);
-}
-
 void g_bevel(int x, int y, int w, int h, int sunken) {
     u32 hi = sunken ? 0x404040 : 0xFFFFFF, lo = sunken ? 0xFFFFFF : 0x404040;
     g_fill(x, y, w, 1, hi);
@@ -272,7 +257,6 @@ static const u32 *icon_get(const char *name, int size) {
         if (icons[i].size == size && icons[i].style == gcfg.style &&
             !strcmp(icons[i].name, name))
             return icons[i].ok ? icons[i].px : 0;
-    if (gx_noio) { icon_missed = 1; return 0; }
     if (nicons == MAX_ICONS || icon_used + (u32)size * size * 4 > ICON_CAP) {
         nicons = 0;
         icon_used = 0;
@@ -312,7 +296,7 @@ void g_icon(int x, int y, int size, const char *name) {
 }
 
 /* ---------- input ring ------------------------------------------------ */
-enum { EV_MOVE, EV_DOWN, EV_UP, EV_RDOWN, EV_KEY };
+enum { EV_MOVE, EV_DOWN, EV_UP, EV_KEY };
 typedef struct { u8 type; short x, y; u16 key; } event_t;
 #define RING 256
 static event_t ring[RING];
@@ -329,7 +313,6 @@ static void mouse_update(int x, int y, int b) {
     static int px, py, pb;
     if (x != px || y != py) push(EV_MOVE, x, y, 0);
     if ((b & 1) != (pb & 1)) push((b & 1) ? EV_DOWN : EV_UP, x, y, 0);
-    if ((b & 2) && !(pb & 2)) push(EV_RDOWN, x, y, 0);
     px = x; py = y; pb = b;
 }
 
@@ -347,7 +330,7 @@ static void input_pump(void) {
         } else if (xhci_mouse_ready()) {
             /* a click without movement changes only the buttons */
             static int last;
-            if ((bt & 3) != (last & 3)) {
+            if ((bt & 1) != (last & 1)) {
                 xhci_mouse_position(&x, &y);
                 mouse_update(x, y, bt);
                 got = 1;
@@ -479,29 +462,17 @@ int grfx_autostart(void) {
            ini_int("/SYSX/SETTINGS.INI", "grafix", 0) == 1;
 }
 
-static int vol = 100;              /* GRFX.INI: kept for the audio driver */
-static int bat;                    /* GRFX.INI: battery = 1 on laptops */
-
 static void settings_load(void) {
     gcfg.style = ini_int("/SYSX/GRFX.INI", "style", 2009) == 1995 ? 0 : 1;
     gcfg.wall = ini_int("/SYSX/GRFX.INI", "wallpaper", 1);
     if (gcfg.wall > 3) gcfg.wall = 1;
-    vol = ini_int("/SYSX/GRFX.INI", "volume", 100);
-    if (vol > 100) vol = 100;
-    bat = ini_int("/SYSX/GRFX.INI", "battery", 0) != 0;
-}
-
-/* one writer for GRFX.INI so a volume click never drops the other keys */
-static void settings_save(void) {
-    char text[96];
-    int n = snprintf(text, sizeof(text),
-                     "style = %d\nwallpaper = %d\nvolume = %d\nbattery = %d\n",
-                     gcfg.style ? 2009 : 1995, gcfg.wall, vol, bat);
-    if (fat32_mounted()) fat32_write_file("/SYSX/GRFX.INI", (const u8 *)text, (u32)n);
 }
 
 void grfx_apply_settings(void) {
-    settings_save();
+    char text[64];
+    int n = snprintf(text, sizeof(text), "style = %d\nwallpaper = %d\n",
+                      gcfg.style ? 2009 : 1995, gcfg.wall);
+    if (fat32_mounted()) fat32_write_file("/SYSX/GRFX.INI", (const u8 *)text, (u32)n);
     wall_load();
     g_dirty_all();
 }
@@ -509,7 +480,6 @@ void grfx_apply_settings(void) {
 /* ---------- windows ---------------------------------------------------- */
 static int title_h(void) { return g_fh + 10; }
 static int bar_h(void) { return g_fh + 18; }
-int gx_bar_h(void) { return bar_h(); }
 
 static rect_t win_body(const win_t *w) {
     int b = 3;
@@ -543,10 +513,6 @@ static void raise_win(int id) {
 }
 
 static void close_win(int id) {
-    if (wins[id].app == APP_TERM && term_busy()) {
-        console_push_key(KEY_CTRL_C);       /* ask the program to stop */
-        return;
-    }
     win_dirty(&wins[id]);
     wins[id].used = 0;
     int n = 0;
@@ -559,7 +525,7 @@ static void close_win(int id) {
 
 static const struct { const char *title, *icon; int w, h; } apps[] = {
     [APP_FILES]   = { "Files", "FOLDER", 560, 420 },
-    [APP_TERM]    = { "Terminal", "TERMINAL", 750, 492 },
+    [APP_TERM]    = { "Terminal", "TERMINAL", 680, 440 },
     [APP_ICONS]   = { "Icons", "IMAGE", 640, 460 },
     [APP_DISPLAY] = { "Display", "DISPLAY", 420, 300 },
     [APP_ABOUT]   = { "About Xenolith", "@MARK48", 440, 320 },
@@ -571,11 +537,7 @@ void grfx_open(int app, const char *path) {
     /* one terminal and one of each dialog; viewers and folders may repeat */
     if (app != APP_FILES && app != APP_TEXT && app != APP_IMAGE)
         for (int i = 0; i < MAX_WINS; i++)
-            if (wins[i].used && wins[i].app == app) {
-                raise_win(i);
-                desk_focus = 0;
-                return;
-            }
+            if (wins[i].used && wins[i].app == app) { raise_win(i); return; }
     int id = 0;
     while (id < MAX_WINS && wins[id].used) id++;
     if (id == MAX_WINS) return;
@@ -594,7 +556,6 @@ void grfx_open(int app, const char *path) {
     app_opened(w);
     order[norder++] = id;
     raise_win(id);
-    desk_focus = 0;
 }
 
 static void draw_window(win_t *w, int active) {
@@ -626,11 +587,39 @@ static void draw_window(win_t *w, int active) {
 }
 
 /* ---------- desktop, taskbar, start menu -------------------------------- */
+static const struct { const char *label, *icon; int app; const char *path; } desk[] = {
+    { "Computer", "COMPUTER", APP_FILES, "/" },
+    { "System",   "FOLDER",   APP_FILES, "/SYSX" },
+    { "Terminal", "TERMINAL", APP_TERM, 0 },
+    { "Icons",    "IMAGE",    APP_ICONS, 0 },
+    { "Display",  "DISPLAY",  APP_DISPLAY, 0 },
+    { "About",    "INFO",     APP_ABOUT, 0 },
+};
+#define NDESK ((int)(sizeof(desk) / sizeof(desk[0])))
+
+static rect_t desk_rect(int i) {
+    int cell_h = 64 + g_fh + 20;
+    int per = (g_sh - bar_h() - 16) / cell_h;
+    if (per < 1) per = 1;
+    return (rect_t){ 12 + (i / per) * 100, 12 + (i % per) * cell_h, 90, cell_h - 8 };
+}
+
+static void draw_desktop(void) {
+    for (int i = 0; i < NDESK; i++) {
+        rect_t r = desk_rect(i);
+        int size = gcfg.style ? 48 : 64;            /* 32 px art doubled */
+        g_icon(r.x + (r.w - size) / 2, r.y + (64 - size) / 2, size, desk[i].icon);
+        int tx = r.x + (r.w - g_text_w(desk[i].label)) / 2;
+        g_text(tx + 1, r.y + 68 + 1, desk[i].label, 0x000000, r.w);
+        g_text(tx, r.y + 68, desk[i].label, 0xFFFFFF, r.w);
+    }
+}
+
 static const char *const menu_labels[MENU_ITEMS] = {
-    "Files", "Programs", "Terminal", "Icons", "Display", "About", "Restart", "Exit to console"
+    "Files", "Terminal", "Icons", "Display", "About", "Restart", "Exit to console"
 };
 static const char *const menu_icons[MENU_ITEMS] = {
-    "FOLDER", "EXCTBL", "TERMINAL", "IMAGE", "DISPLAY", "INFO", "REBOOT", "LOGOUT"
+    "FOLDER", "TERMINAL", "IMAGE", "DISPLAY", "INFO", "REBOOT", "LOGOUT"
 };
 
 static rect_t menu_rect(void) {
@@ -661,93 +650,8 @@ static void draw_menu(void) {
 
 static int task_w(void) {
     int n = norder ? norder : 1;
-    /* 120 for Start, 90 for the clock, 80 for the status tray */
-    int w = (g_sw - 120 - 90 - 80) / n;
+    int w = (g_sw - 120 - 90) / n;
     return w > 170 ? 170 : w;
-}
-
-/* ---------- status tray -------------------------------------------------- */
-/* Right-hand corner of the bar: what the machine is connected to, how loud
- * it is and - only when GRFX.INI carries battery = 1 - the battery.  A
- * click on any icon pops a one-line note above the bar.  There is no audio
- * or ACPI driver yet, so the volume level is a saved setting and the
- * battery is a flag; both exist so the drivers have somewhere to hook in. */
-#define TRAY_MAX 3
-static rect_t tray_r[TRAY_MAX];
-static int tray_n;
-static int net_shown = -1;         /* state the bar was last drawn with */
-static int note_on;
-static rect_t note_r;
-static char note_text[96];
-
-static int net_state(void) {       /* 0 no nic, 1 nic, 2 nic + address */
-    if (!net_present()) return 0;
-    return net_my_ip() ? 2 : 1;
-}
-
-static const char *net_state_icon(void) {
-    int s = net_state();
-    return s == 2 ? "ETHERNET" : s == 1 ? "LAN" : "NOCNCT";
-}
-
-static void draw_tray(int y, int h) {
-    const char *icons[TRAY_MAX];
-    int n = 2 + (bat ? 1 : 0);
-    icons[0] = net_state_icon();
-    icons[1] = vol ? "VOLUME" : "MUTE";
-    if (bat) icons[2] = "BATTERY";
-    int x = g_sw - 5 * g_fw - 16 - n * 20, iy = y + (h - 16) / 2;
-    tray_n = n;
-    net_shown = net_state();
-    for (int i = 0; i < n; i++, x += 20) {
-        g_icon(x, iy, 16, icons[i]);
-        tray_r[i] = (rect_t){ x, y, 16, h };
-    }
-}
-
-static void draw_note(void) {
-    rect_t r = note_r;
-    if (gcfg.style == 0) {
-        g_fill(r.x, r.y, r.w, r.h, 0xFFFFCC);
-        g_bevel(r.x, r.y, r.w, r.h, 0);
-    } else {
-        g_fill(r.x, r.y, r.w, r.h, 0x10294C);
-        g_bevel(r.x, r.y, r.w, r.h, 1);
-    }
-    g_text(r.x + 8, r.y + (r.h - g_fh) / 2, note_text,
-           gcfg.style ? 0xFFFFFF : 0x101010, r.w - 12);
-}
-
-static void note_hide(void) {
-    if (!note_on) return;
-    note_on = 0;
-    g_dirty(note_r.x, note_r.y, note_r.w, note_r.h);
-}
-
-/* icon 0 reports the link, 1 steps the volume down and wraps, 2 the cell */
-static void tray_note(int i) {
-    if (i == 0) {
-        int s = net_state();
-        if (s == 0) snprintf(note_text, sizeof note_text, "no network hardware");
-        else if (s == 1) snprintf(note_text, sizeof note_text, "%s: no address",
-                                  net_name());
-        else snprintf(note_text, sizeof note_text, "%s %u.%u.%u.%u", net_name(),
-                      NET_IP_STR(net_my_ip()));
-    } else if (i == 1) {
-        vol = vol <= 0 ? 100 : vol - 25;
-        settings_save();
-        bar_dirty();
-        snprintf(note_text, sizeof note_text, "volume %d%%", vol);
-    } else {
-        snprintf(note_text, sizeof note_text, "battery full");
-    }
-    int w = g_text_w(note_text) + 16, h = g_fh + 12;
-    int x = tray_r[i].x + 8 - w / 2;
-    if (x < 2) x = 2;
-    if (x + w > g_sw - 2) x = g_sw - 2 - w;
-    note_r = (rect_t){ x, g_sh - bar_h() - h - 4, w, h };
-    note_on = 1;
-    g_dirty(note_r.x, note_r.y, note_r.w, note_r.h);
 }
 
 static void draw_taskbar(void) {
@@ -772,8 +676,6 @@ static void draw_taskbar(void) {
         g_text(bx + 28, y + (h - g_fh) / 2, wins[i].title, 0x101010, bw - 38);
         bx += bw;
     }
-
-    draw_tray(y, h);
 
     rtc_time_t t;
     char clk[8] = "--:--";
@@ -809,7 +711,7 @@ static void compose(rect_t r) {
     clip = r;
     for (int y = r.y; y < r.y + r.h; y++)
         memcpy(back + (u64)y * g_sw + r.x, wall + (u64)y * g_sw + r.x, (u32)r.w * 4);
-    desk_draw();
+    draw_desktop();
     int f = focused();
     for (int i = 0; i < norder; i++) {
         win_t *w = &wins[order[i]];
@@ -817,9 +719,7 @@ static void compose(rect_t r) {
         if (!w->minimized && overlap(&box, &r)) draw_window(w, order[i] == f);
     }
     draw_taskbar();
-    if (note_on) draw_note();
     if (menu_open) draw_menu();
-    overlay_draw(mx, my);
     draw_cursor();
 }
 
@@ -842,22 +742,11 @@ static void cursor_dirty(void) { g_dirty(mx, my, CUR_W, CUR_H); }
 
 /* ---------- events ------------------------------------------------------- */
 static void menu_pick(int i) {
-    static const int app[6] = { APP_FILES, APP_FILES, APP_TERM, APP_ICONS, APP_DISPLAY, APP_ABOUT };
+    static const int app[5] = { APP_FILES, APP_TERM, APP_ICONS, APP_DISPLAY, APP_ABOUT };
     extern void shell_exec(char *cmd);
-    if (i < 6) grfx_open(app[i], i == 1 ? "/SYSX/BIN" : "/");
-    else if (term_busy()) gx_notice("GRFX", "Finish the program in the terminal first.");
-    else if (i == 6) { char c[] = "reboot"; shell_exec(c); }
+    if (i < 5) grfx_open(app[i], "/");
+    else if (i == 5) { char c[] = "reboot"; shell_exec(c); }
     else quit = 1;
-}
-
-void gx_run_program(const char *elf, const char *arg) {
-    if (term_busy()) {
-        gx_notice("Terminal", "Another program is still running.");
-        return;
-    }
-    grfx_open(APP_TERM, "/");
-    desk_focus = 0;                         /* the keys are the program's */
-    term_queue(elf, arg);
 }
 
 static void set_menu(int open) {
@@ -873,13 +762,6 @@ static int inside(rect_t r) {
 
 static void click(void) {
     int h = bar_h();
-    int dbl = pit_ticks() - click_at < 450 && mx - click_x < 6 && click_x - mx < 6 &&
-              my - click_y < 6 && click_y - my < 6;
-    click_at = dbl ? 0 : pit_ticks();
-    click_x = mx;
-    click_y = my;
-    if (overlay_active()) { overlay_click(mx, my); return; }
-    note_hide();
     if (menu_open) {
         rect_t m = menu_rect();
         set_menu(0);
@@ -902,15 +784,12 @@ static void click(void) {
             }
             bx += bw;
         }
-        for (int i = 0; i < tray_n; i++)
-            if (inside(tray_r[i])) { tray_note(i); return; }
         return;
     }
     for (int i = norder - 1; i >= 0; i--) {
         int id = order[i];
         win_t *w = &wins[id];
         if (w->minimized || !inside(w->r)) continue;
-        desk_focus = 0;
         if (id != focused()) raise_win(id);
         int th = title_h(), bs = th - 8;
         if (my < w->r.y + th) {
@@ -929,51 +808,26 @@ static void click(void) {
         rect_t body = win_body(w);
         if (inside(body)) {
             win_dirty(w);
-            app_dragging = id;
-            app_click(w, body, mx, my, dbl);
+            app_click(w, body, mx, my);
         }
         return;
     }
-    desk_focus = 1;
-    desk_click(mx, my, dbl);
-}
-
-static void right_click(void) {
-    if (menu_open) set_menu(0);
-    note_hide();
-    overlay_close();
-    if (my >= g_sh - bar_h()) return;
-    for (int i = norder - 1; i >= 0; i--) {
-        win_t *w = &wins[order[i]];
-        if (w->minimized || !inside(w->r)) continue;
-        desk_focus = 0;
-        if (order[i] != focused()) raise_win(order[i]);
-        rect_t body = win_body(w);
-        if (inside(body)) { win_dirty(w); app_context(w, body, mx, my); }
-        return;
-    }
-    desk_focus = 1;
-    desk_context(mx, my);
+    for (int i = 0; i < NDESK; i++)
+        if (inside(desk_rect(i))) { grfx_open(desk[i].app, desk[i].path); return; }
 }
 
 static void key(int k) {
     int f = focused();
-    if (overlay_active()) { overlay_key(k); return; }
-    /* a running program owns the keys of its window, Esc included */
-    if (term_busy() && !desk_focus && f >= 0 && wins[f].app == APP_TERM) {
-        console_push_key(k);
-        return;
-    }
-    if (k == 0x1B) {                    /* Esc: note, menu, window, desktop */
-        if (note_on) note_hide();
-        else if (menu_open) set_menu(0);
+    if (k == 0x1B) {                    /* Esc: menu, window, desktop */
+        if (menu_open) set_menu(0);
         else if (f >= 0) close_win(f);
-        else if (!term_busy()) quit = 1;
+        else quit = 1;
         return;
     }
-    if (desk_focus || f < 0) { desk_key(k); return; }
-    win_dirty(&wins[f]);
-    app_key(&wins[f], win_body(&wins[f]), k);
+    if (f >= 0) {
+        win_dirty(&wins[f]);
+        app_key(&wins[f], win_body(&wins[f]), k);
+    }
 }
 
 static void handle(const event_t *e) {
@@ -983,14 +837,10 @@ static void handle(const event_t *e) {
     my = e->y;
     cursor_dirty();
     if (e->type == EV_DOWN) { mbtn = 1; click(); }
-    else if (e->type == EV_RDOWN) right_click();
-    else if (e->type == EV_UP) { mbtn = 0; drag = app_dragging = -1; desk_release(); }
+    else if (e->type == EV_UP) { mbtn = 0; drag = -1; }
     else {
         if (menu_open) { rect_t m = menu_rect(); g_dirty(m.x, m.y, m.w, m.h); }
-        overlay_move();
-        if (!mbtn) return;
-        desk_drag(mx, my);
-        if (drag >= 0 && wins[drag].used) {
+        if (drag >= 0 && mbtn && wins[drag].used) {
             win_t *w = &wins[drag];
             win_dirty(w);
             w->r.x = mx - drag_ox;
@@ -998,50 +848,8 @@ static void handle(const event_t *e) {
             if (w->r.y < 0) w->r.y = 0;
             if (w->r.y > g_sh - bar_h() - title_h()) w->r.y = g_sh - bar_h() - title_h();
             win_dirty(w);
-        } else if (app_dragging >= 0 && wins[app_dragging].used) {
-            win_t *w = &wins[app_dragging];
-            app_drag(w, win_body(w), mx, my);
-            win_dirty(w);
         }
     }
-}
-
-static void drain(void) {
-    while (ring_tail != ring_head && !quit) {
-        event_t e = ring[ring_tail];
-        ring_tail = (ring_tail + 1) % RING;
-        handle(&e);
-    }
-}
-
-/* Called while a command in the terminal is running. may_handle = 0: it is
- * printing (possibly from inside the file system), so only move the pointer
- * and repaint from caches. may_handle = 1: it waits for a key. */
-void grfx_yield(int may_handle) {
-    static u64 last;
-    static int inside_yield;
-    if (inside_yield) return;
-    if (!may_handle && pit_ticks() - last < 40) return;
-    inside_yield = 1;
-    last = pit_ticks();
-    int redirected = video_is_redirected();
-    if (redirected) video_redirect_suspend();
-    input_pump();
-    if (may_handle) drain();
-    else
-        while (ring_tail != ring_head && ring[ring_tail].type == EV_MOVE) {
-            event_t e = ring[ring_tail];
-            ring_tail = (ring_tail + 1) % RING;
-            handle(&e);
-        }
-    for (int i = 0; i < MAX_WINS; i++)
-        if (wins[i].used && wins[i].app == APP_TERM && !wins[i].minimized) win_dirty(&wins[i]);
-    gx_noio = !may_handle;
-    if (may_handle && icon_missed) { icon_missed = 0; g_dirty_all(); }
-    if (ndirty) grfx_present();
-    gx_noio = 0;
-    if (redirected) video_redirect_resume();
-    inside_yield = 0;
 }
 
 int grfx_run(void) {
@@ -1080,31 +888,26 @@ int grfx_run(void) {
             for (int x = 0; x < g_sw; x++) front[(u64)y * pitch_px + x] = back[(u64)y * g_sw + x];
     }
     wall_load();
-    term_reset();
-    overlay_close();
-    desk_focus = 1;
-    app_dragging = -1;
-    syscall_set_mmap_end(0x08000000ULL);    /* programs stay below our buffers */
-    desk_reload();
+    g_dirty_all();
 
     int minute = -1;
     u64 last_clock = 0;
     while (!quit) {
         input_pump();
-        drain();
-        if (icon_missed) { icon_missed = 0; g_dirty_all(); }
-        term_pending();             /* outside handle(): it may block */
+        while (ring_tail != ring_head && !quit) {
+            event_t e = ring[ring_tail];
+            ring_tail = (ring_tail + 1) % RING;
+            handle(&e);
+        }
         if (pit_ticks() - last_clock > 1000) {
             rtc_time_t t;
             last_clock = pit_ticks();
             if (rtc_read(&t) == 0 && t.minute != minute) { minute = t.minute; bar_dirty(); }
-            if (net_state() != net_shown) bar_dirty();   /* cable, dhcp */
         }
         if (!quit && ndirty) grfx_present();
         net_poll();                 /* the network stays alive */
         hlt();                      /* sleep until the next timer tick */
     }
-    syscall_set_mmap_end(0x0E000000ULL);
     video_set_hold(0);              /* the console comes back as it was */
     running = 0;
     return 0;
