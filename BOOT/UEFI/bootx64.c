@@ -206,6 +206,10 @@ typedef struct {
     EFI_HANDLE ParentHandle;
     VOID *SystemTable;
     EFI_HANDLE DeviceHandle;
+    UINT64 ImageBase;      /* where firmware loaded this very file   */
+    UINTN ImageSize;
+    UINT32 ImageCodeType;
+    UINT32 ImageDataType;
 } EFI_LOADED_IMAGE_PROTOCOL;
 
 static EFI_GUID LoadedImageGuid = {
@@ -220,6 +224,8 @@ static EFI_GUID GraphicsOutputGuid = {
 
 static EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
 static EFI_FILE_PROTOCOL *volume;      /* boot volume, opened early for INI read */
+static UINT64 image_base;              /* this loader, wherever it sits        */
+static UINTN image_size;
 
 typedef EFI_STATUS (*GOP_QUERY)(EFI_GRAPHICS_OUTPUT_PROTOCOL *, UINT32, UINTN *,
                                 EFI_GRAPHICS_OUTPUT_MODE_INFORMATION **);
@@ -602,6 +608,18 @@ static void fill(INT32 y0, INT32 h, UINT32 color) {
     }
 }
 
+/* Where firmware loaded this very file.  The loader keeps running from
+ * its own image after the page tables are replaced below, so an image
+ * the identity map does not reach has to be mapped explicitly. */
+static void capture_image(EFI_HANDLE image_handle) {
+    EFI_LOADED_IMAGE_PROTOCOL *img = NULL;
+    if (EFI_ERROR(bs->HandleProtocol(image_handle, &LoadedImageGuid,
+                                     (VOID **)&img)) || !img)
+        return;
+    image_base = img->ImageBase;
+    image_size = img->ImageSize;
+}
+
 static int open_volume(EFI_HANDLE image_handle) {
     EFI_LOADED_IMAGE_PROTOCOL *image = NULL;
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
@@ -667,7 +685,55 @@ static void text(INT32 row, const char *s, UINT32 color) {
     }
 }
 
+/* One yellow square per loader stage, top right: the kernel draws its
+ * own marks on the top left, so a photo separates the two halves of the
+ * boot.  The bar only moves while a wait runs, so on a machine that
+ * stops the squares are the only trace of the last live stage. */
+static void mark(UINT32 n) {
+    if (!boot_info.fb_addr || n == 0 || n > 32) return;
+    UINT32 *fb = (UINT32 *)(UINTN)boot_info.fb_addr;
+    UINT32 side = boot_info.height < boot_info.width ? boot_info.height
+                                                     : boot_info.width;
+    UINT32 s = side / 40;
+    if (s < 4) s = 4;
+    if (s > 24) s = 24;
+    UINT32 x = boot_info.width - 8 - n * (s + 6);
+    UINT32 y = 8;
+    if ((INT32)x < 0 || x + s >= boot_info.width || y + s >= boot_info.height)
+        return;
+    for (UINT32 yy = 0; yy < s; yy++)
+        for (UINT32 xx = 0; xx < s; xx++)
+            fb[(UINT64)(y + yy) * (boot_info.pitch / 4) + x + xx] =
+                0x00FFFF00u;
+}
+
+/* The boot stops here for good: the code stays on screen and the bar
+ * keeps moving, so it is clear the machine is alive and waiting for the
+ * code to be read.  Without a graphics mode the lines go to the firmware
+ * console instead, once.  The optional detail line names the exact
+ * memory range that stopped the boot. */
+static void die(const char *code, const char *msg, const char *detail) {
+    text(0, code, 0x00FF5555);
+    text(1, msg, 0x00FFFFFF);
+    if (detail) text(2, detail, 0x00AAAAAA);
+    for (;;) stall_ms(1000);
+}
+
 static char *put_str(char *d, const char *s) { while (*s) *d++ = *s++; *d = 0; return d; }
+
+static char *put_hex(char *d, UINT64 v) {
+    char t[16];
+    int n = 0;
+    do {
+        int x = (int)(v & 15);
+        t[n++] = (char)(x < 10 ? '0' + x : 'a' + x - 10);
+        v >>= 4;
+    } while (v);
+    *d++ = '0'; *d++ = 'x';
+    while (n) *d++ = t[--n];
+    *d = 0;
+    return d;
+}
 
 static char *put_num(char *d, UINTN v) {
     char t[24];
@@ -846,56 +912,279 @@ static void load_kernel(void) {
     draw_logo();
 }
 
-static int low_mem_in_use(const EFI_MEMORY_DESCRIPTOR *map, UINTN map_size,
-                          UINTN desc_size) {
-    if (!map || desc_size < sizeof(EFI_MEMORY_DESCRIPTOR)) return 0;
+/* Regions this boot writes after ExitBootServices: the kernel image, the
+ * page tables, the XDRV/ELF area, the kernel's own .bss with the heap and
+ * the early stack.  A firmware descriptor of a type that must survive the
+ * boot (runtime services, ACPI, MMIO - and reserved memory at 1 MB and
+ * above) touching them means the kernel would land on top of firmware
+ * data.  Boot services code and data are deliberately absent from that
+ * list: the spec frees them together with the boot services, and real
+ * firmware loves to place them low - refusing those was what sent
+ * machines straight back to the boot order.  The EBDA at the top of the
+ * first megabyte is plain RAM by definition and the kernel image reaches
+ * it, so it is reclaimed rather than refused. */
+/* The first conflict found by the check below, for the E2 detail line. */
+static const char *bad_region;            /* which kernel region        */
+static UINT64 bad_lo, bad_hi;             /* the firmware range         */
+static UINT32 bad_type;                   /* its memory type            */
+static int bad_image;                     /* 1: the loader's own image  */
+
+static int firmware_in(const EFI_MEMORY_DESCRIPTOR *map, UINTN map_size,
+                       UINTN desc_size, UINT64 lo, UINT64 hi) {
+    if (!map || desc_size < sizeof(EFI_MEMORY_DESCRIPTOR) || lo >= hi) return 0;
     for (UINTN off = 0; off + sizeof(EFI_MEMORY_DESCRIPTOR) <= map_size;
          off += desc_size) {
         const EFI_MEMORY_DESCRIPTOR *d =
             (const EFI_MEMORY_DESCRIPTOR *)((const UINT8 *)map + off);
         UINT64 start = d->PhysicalStart;
         UINT64 end = start + (d->NumberOfPages << 12);
-        if (start < 0x10000 && end > 0x1000 && d->Type != 7 )
+        if (start >= hi || end <= lo) continue;
+        if (start >= 0x9FC00 && end <= 0xA0000) continue;   /* the EBDA */
+        int danger;
+        switch (d->Type) {
+        case 0:
+            /* Reserved RAM below the VGA aperture is the EBDA and other
+             * BIOS leftovers: nobody reads it after ExitBootServices and
+             * the kernel image has nowhere else to live below 1 MB, so
+             * it is reclaimed instead of refused.  Reserved at 1 MB and
+             * up still stops the boot - real structures can sit there. */
+            danger = end > 0xA0000;
+            break;
+        case 5:  case 6:  case 8:  case 9:
+        case 10: case 11: case 12: case 13:
+            danger = 1;
+            break;
+        default:
+            danger = 0;
+            break;
+        }
+        if (danger) {
+            bad_lo = start;
+            bad_hi = end;
+            bad_type = d->Type;
+            bad_image = 0;
             return 1;
+        }
     }
     return 0;
 }
 
+/* The loader's own image overlapping a region written after the page
+ * tables change would destroy the code that is still running. */
+static int image_hits(UINT64 lo, UINT64 hi) {
+    if (image_size == 0 || image_base >= hi || image_base + image_size <= lo)
+        return 0;
+    bad_lo = image_base;
+    bad_hi = image_base + image_size;
+    bad_image = 1;
+    return 1;
+}
+
+static int low_mem_in_use(const EFI_MEMORY_DESCRIPTOR *map, UINTN map_size,
+                          UINTN desc_size) {
+    static const struct { UINT64 lo, hi; const char *name; } writes[] = {
+        {0x4000,     0xA0000,   "img"},    /* kernel image            */
+        {0x100000,   0x110000,  "pt"},     /* page tables             */
+        {0x144000,   0x1C0000,  "xdrv"},   /* XDRV image, ELF stack   */
+        {0x200000,   0x380000,  "bss"},    /* HID ring, .bss, heap    */
+        {0x6E0000,   0x700000,  "stk"},    /* early kernel stack      */
+    };
+    for (UINTN i = 0; i < sizeof writes / sizeof writes[0]; i++) {
+        bad_region = writes[i].name;
+        if (firmware_in(map, map_size, desc_size, writes[i].lo, writes[i].hi))
+            return 1;
+        if (image_hits(writes[i].lo, writes[i].hi)) return 1;
+    }
+    return 0;
+}
+
+/* A fixed buffer for the memory map.  The previous pool churn -
+ * FreePool, AllocatePool, GetMemoryMap on every attempt - called three
+ * boot services around ExitBootServices, and after a failed attempt
+ * (a stale map key is routine on real firmware) the spec only promises
+ * GetMemoryMap and ExitBootServices to still work: some firmware has
+ * already half-torn the services down and dies on FreePool.  With a
+ * static buffer each retry is down to those two calls. */
+static UINT8 map_buffer[128 * 1024];
+
+/* ---- the call into ExitBootServices ---------------------------------
+ * The teardown inside firmware runs deeper than anything the loader
+ * itself does, and firmware may hand the image a small stack, so the
+ * call gets its own 64 KB.  Interrupts go off first: with the timer
+ * stopped nothing can fire between GetMemoryMap and the call, so the
+ * key cannot go stale, and the teardown runs without the firmware
+ * timer - the state GRUB and the Linux EFI stub reach ExitBootServices
+ * in.  An IDT of our own is loaded for the call as well, every vector
+ * pointing at one stub that reports the faulting vector on screen: a
+ * fault inside firmware code then shows its number instead of triple
+ * faulting back into the firmware boot order.  Hardware interrupts
+ * cannot reach the new IDT because the cli comes first. */
+static UINT8 ebs_stack[64 * 1024] __attribute__((used));
+
+static EFI_STATUS call_ebs(EFI_STATUS (*fn)(EFI_HANDLE, UINTN),
+                           EFI_HANDLE handle, UINTN key) {
+    EFI_STATUS ret;
+    UINT64 old_rsp;
+    /* handle and key are pinned to rcx/rdx - the MS x64 argument
+     * registers - and nothing before the call touches them, so they
+     * are still in place after the stack switch.  The frame itself
+     * stays on the old stack and is never addressed after the switch,
+     * which is why nothing here reads frame memory. */
+    __asm__ volatile(
+        "movq %%rsp, %[old]\n\t"
+        "leaq ebs_stack + 65536(%%rip), %%rsp\n\t"
+        "andq $-16, %%rsp\n\t"
+        "subq $32, %%rsp\n\t"          /* MS x64 shadow space */
+        "callq *%[f]\n\t"
+        "movq %[old], %%rsp\n\t"
+        : [old] "=&r"(old_rsp), "=a"(ret)
+        : [h] "c"(handle), [k] "d"(key), [f] "r"(fn)
+        : "memory", "cc", "r8", "r9", "r10", "r11");
+    return ret;
+}
+
+/* 256 ten-byte stubs: push the vector, jump to the common handler.
+ * Every CPU exception lives below 32, so any vector >= 32 arriving
+ * here is a hardware interrupt no matter which base the firmware gave
+ * the PIC: 0x20 in QEMU, 0x68 on the laptop.  Such a tick is normal -
+ * the firmware restores the flags it saved on entry inside its own
+ * calls - and must be acknowledged and returned from, not treated as
+ * a crash. */
+__asm__(
+    ".text\n"
+    ".align 16\n"
+    "xeno_idt_stubs:\n"
+    ".set xeno_vec, 0\n"
+    ".rept 32\n"                      /* 0-31: CPU exceptions */
+    ".byte 0x68\n"
+    ".long xeno_vec\n"
+    "jmp xeno_idt_fault\n"
+    ".set xeno_vec, xeno_vec + 1\n"
+    ".endr\n"
+    ".rept 224\n"                     /* 32-255: hardware IRQs */
+    ".byte 0x68\n"
+    ".long xeno_vec\n"
+    "jmp xeno_idt_irq\n"
+    ".set xeno_vec, xeno_vec + 1\n"
+    ".endr\n"
+    ".align 16\n"
+    "xeno_idt_fault:\n"
+    "movq (%rsp), %rcx\n\t"           /* the vector the stub pushed */
+    "andq $-16, %rsp\n\t"
+    "subq $32, %rsp\n\t"
+    "call xeno_fault_c\n\t"
+    "1: cli\n\thlt\n\tjmp 1b\n"
+    ".align 16\n"
+    "xeno_idt_irq:\n"                 /* rax/rcx/rdx are volatile in
+                                       * both ABIs, so the interrupted
+                                       * firmware code cannot be relying
+                                       * on them across the tick        */
+    "movq (%rsp), %rcx\n\t"           /* the vector the stub pushed */
+    "cmpl $40, %ecx\n\t"              /* 40-47 came from the slave PIC */
+    "jb 1f\n\t"
+    "movw $0xA0, %dx\n\t"
+    "movb $0x20, %al\n\t"
+    "outb %al, %dx\n\t"
+    "1: movw $0x20, %dx\n\t"
+    "movb $0x20, %al\n\t"
+    "outb %al, %dx\n\t"
+    "addq $8, %rsp\n\t"               /* drop the pushed vector */
+    "iretq\n");
+
+extern void xeno_idt_stubs(void);
+
+void xeno_fault_c(unsigned long vec) {
+    char buf[48];
+    char *p = buf;
+    const char *s = "boot fault, vector ";
+    char t[8];
+    int n = 0;
+    while (*s) *p++ = *s++;
+    do {
+        t[n++] = (char)('0' + (int)(vec % 10));
+        vec /= 10;
+    } while (vec);
+    while (n) *p++ = t[--n];
+    *p = 0;
+    text(4, buf, 0x00FF5555);
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+static void install_fault_idt(void) {
+    static UINT64 idt[512] __attribute__((aligned(16)));
+    static struct {
+        UINT16 limit;
+        UINT64 base;
+    } __attribute__((packed)) idtr;
+    UINT16 cs;
+    UINT64 stubs = (UINT64)(UINTN)xeno_idt_stubs;
+
+    __asm__ volatile("movw %%cs, %0" : "=r"(cs));
+    for (int i = 0; i < 256; i++) {
+        UINT64 off = stubs + (UINT64)i * 10;
+        /* Gate layout: offset15:0 | selector | IST=0 | type=0x8E |
+         * offset31:16 in bits 48-63, offset63:32 in the second qword.
+         * The offset31:16 field belongs in bits 48-63 - putting it in
+         * 32-47 overwrites IST with garbage and truncates the handler
+         * to its low 16 bits, which makes every fault after this point
+         * triple fault instead of reaching the reporter. */
+        idt[i * 2]     = (off & 0xFFFF) | ((UINT64)cs << 16) |
+                         (0x8EULL << 40) | ((off & 0xFFFF0000ULL) << 32);
+        idt[i * 2 + 1] = off >> 32;
+    }
+    idtr.limit = (UINT16)(sizeof(idt) - 1);
+    idtr.base = (UINT64)(UINTN)idt;
+    __asm__ volatile("lidt %0" : : "m"(idtr));
+}
+
 static int exit_boot_services(EFI_HANDLE image_handle) {
-    UINTN map_size = 0;
+    UINTN map_size = sizeof(map_buffer);
     UINTN map_key = 0;
     UINTN descriptor_size = 0;
     UINT32 descriptor_version = 0;
-    EFI_MEMORY_DESCRIPTOR *map = NULL;
 
+    __asm__ volatile("cli");            /* stops the timer for now, but
+                                         * firmware restores the flags it
+                                         * saved on entry inside its own
+                                         * calls, so IRQ stubs above stay
+                                         * armed for that window        */
+    install_fault_idt();
+    mark(4);                            /* the memory map is being taken */
+    text(3, "reading the memory map", 0x00AAAAAA);
     for (int attempt = 0; attempt < 8; attempt++) {
-        UINTN wanted = map_size + 2 * descriptor_size + 4096;
-        if (wanted < map_size) return -1;
-
-        if (map) {
-            bs->FreePool(map);
-            map = NULL;
-        }
-        map_size = wanted;
-        if (EFI_ERROR(bs->AllocatePool(EFI_MEMORY_TYPE_LOADER_DATA, map_size, (VOID **)&map))) return -1;
-
-        UINTN query_size = map_size;
-        EFI_STATUS status = bs->GetMemoryMap(&query_size, map, &map_key, &descriptor_size, &descriptor_version);
-        if (status == EFI_BUFFER_TOO_SMALL) {
-            map_size = query_size;
-            continue;
-        }
-        if (EFI_ERROR(status)) return -1;
+        UINTN query_size = sizeof(map_buffer);
+        EFI_MEMORY_DESCRIPTOR *map = (EFI_MEMORY_DESCRIPTOR *)map_buffer;
+        EFI_STATUS status = bs->GetMemoryMap(&query_size, map, &map_key,
+                                             &descriptor_size,
+                                             &descriptor_version);
+        if (EFI_ERROR(status)) return -1;   /* fixed buffer: E1 on overflow */
+        /* The call above runs firmware code that restores the flags it
+         * saved on entry, so the timer may be ticking again by now.
+         * Stop it at once: from here to ExitBootServices only our own
+         * code runs, and the map key must not go stale.  The IRQ stubs
+         * above stay armed for the few instructions and for whatever
+         * the firmware does inside ExitBootServices itself. */
+        __asm__ volatile("cli");
         map_size = query_size;
+        mark(5);
+        text(3, "map read, checking firmware memory", 0x00AAAAAA);
 
         if (low_mem_in_use(map, map_size, descriptor_size)) {
-            say(L"Xeno UEFI: firmware uses 0x1000-0xFFFF, kernel not loaded\r\n");
-            return -1;
+            say(L"Xeno UEFI: firmware memory inside the kernel area\r\n");
+            return -2;
         }
 
-        if (!EFI_ERROR(bs->ExitBootServices(image_handle, map_key))) return 0;
+        mark(6);
+        text(3, "calling ExitBootServices", 0x00AAAAAA);
+        status = call_ebs(bs->ExitBootServices, image_handle, map_key);
+        mark(7);                        /* EBS returned; 6 without 7 means
+                                         * it died inside the call        */
+        text(3, "ExitBootServices returned", 0x00AAAAAA);
+        if (!EFI_ERROR(status)) return 0;
+        /* stale key: the services stay alive on failure, so only the
+         * map is taken again on the next attempt */
     }
-    return -1;
+    return -3;
 }
 
 static UINT32 io_in32(UINT16 port) {
@@ -1001,9 +1290,54 @@ static void install_page_tables(void) {
         }
     }
 
+    /* Firmware may have loaded this file above 4 GB, outside the identity
+     * map the tables above build.  The next instruction fetch after
+     * mov cr3 would then fault and reset the machine, so the image gets
+     * its own 2 MB pages.  The scratch pages 0x6000-0x8000 inside the
+     * page-table block are unused: 0xA000 and up belong to the MMIO maps. */
+    {
+        UINT64 lo = image_base & ~0x1FFFFFULL;
+        UINT64 hi = (image_base + image_size + 0x1FFFFFULL) & ~0x1FFFFFULL;
+        UINT64 first = lo & ~0x3FFFFFFFULL;      /* the 1 GB the image starts in */
+        for (UINT64 gb = first; image_size && gb < hi; gb += 0x40000000ULL) {
+            UINT64 pi = gb >> 39;
+            UINT64 qi = (gb >> 30) & 511u;
+            if (pi == 0 || pi >= 512) continue;
+
+            UINT64 *pdpt;
+            if (pml4[pi]) {
+                pdpt = (UINT64 *)(pml4[pi] & ~0xFFFULL);
+            } else {
+                pdpt = (UINT64 *)(PAGE_TABLES + 0x6000);
+                memset(pdpt, 0, 0x1000);
+                pml4[pi] = (PAGE_TABLES + 0x6000) | 3;
+            }
+            if (pdpt[qi]) continue;      /* fb/xhci mapped this GB already */
+
+            UINT64 pd_page =
+                PAGE_TABLES + 0x7000 + ((gb - first) >> 30) * 0x1000;
+            UINT64 *pd = (UINT64 *)pd_page;
+            memset(pd, 0, 0x1000);
+            for (int e = 0; e < 512; e++)
+                pd[e] = gb + (UINT64)e * 0x200000ULL + 0x83;
+            pdpt[qi] = pd_page | 3;
+        }
+    }
+
+    /* Firmware may leave SMEP, SMAP, PGE, PCID or LA57 set in CR4.  Our
+     * tables map the first 4 GB as user pages - ring 3 owns this map -
+     * so SMAP would trap every kernel write and SMEP the very next
+     * instruction fetch after the switch, both before the first stage
+     * square can be drawn: a silent reboot loop.  PGE and PCID would
+     * keep firmware's global TLB entries alive across mov cr3, LA57
+     * would walk the 4-level root as a 5-level one.  None of them are
+     * needed once the boot services are gone.  QEMU firmware clears all
+     * of these, which is why the bug only showed up on real hardware. */
     UINT64 cr4;
     __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
-    cr4 |= 0x20;
+    cr4 &= ~((1ULL << 7) | (1ULL << 12) | (1ULL << 17) |
+             (1ULL << 20) | (1ULL << 21));
+    cr4 |= 0x20;                          /* PSE: 2 MB pages */
     __asm__ volatile("movq %0, %%cr4" : : "r"(cr4) : "memory");
     __asm__ volatile("movq %0, %%cr3" : : "r"(PAGE_TABLES) : "memory");
 }
@@ -1082,6 +1416,7 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
 
     say(L"Xeno UEFI x64 (gop-res v3)\r\n");
     if (bs->SetWatchdogTimer) bs->SetWatchdogTimer(0, 0, 0, NULL);
+    capture_image(image_handle);
 
     if (open_volume(image_handle) != 0)
         say(L"Xeno UEFI: cannot open the boot volume\r\n");
@@ -1090,21 +1425,56 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
     }
 
     draw_logo();
+    mark(1);
     load_kernel();
+    mark(2);
     UINTN kernel_size = KERNEL_IMG_SIZE;     /* verified equal to the disk */
 
     boot_info.rsdp = find_rsdp(system_table);   /* ACPI root pointer */
+    mark(3);
 
-    if (exit_boot_services(image_handle) != 0) return EFI_LOAD_ERROR;
+    int ebs = exit_boot_services(image_handle);
+    if (ebs == -2) {
+        char detail[72], *p;
+        if (bad_image) {
+            p = put_str(detail, "loader image ");
+            p = put_hex(p, bad_lo);
+            *p++ = '-';
+            p = put_hex(p, bad_hi);
+            p = put_str(p, " overlaps ");
+        } else {
+            p = put_str(detail, "type ");
+            p = put_num(p, bad_type);
+            *p++ = ' ';
+            p = put_hex(p, bad_lo);
+            *p++ = '-';
+            p = put_hex(p, bad_hi);
+            p = put_str(p, " vs ");
+        }
+        put_str(p, bad_region ? bad_region : "?");
+        die("E2", "firmware memory inside the kernel area", detail);
+    }
+    if (ebs == -3) die("E3", "ExitBootServices rejects the map key", 0);
+    if (ebs != 0)  die("E1", "cannot read the memory map", 0);
 
     __asm__ volatile("cli");
 
     memcpy((void *)KERNEL_ADDR, kernel_buffer, kernel_size);
-    memset((void *)(KERNEL_ADDR + kernel_size), 0,
-           (size_t)(PAGE_TABLES - KERNEL_ADDR - kernel_size));
+    /* Stop below the VGA aperture: 0xA0000-0xFFFFF is the ROM window and
+     * the BIOS area where real firmware keeps the RSDP the kernel is
+     * about to read - writing there is pointless and destructive. */
+    {
+        UINT64 wipe_end = PAGE_TABLES < 0xA0000ULL ? PAGE_TABLES : 0xA0000ULL;
+        if (wipe_end > KERNEL_ADDR + kernel_size)
+            memset((void *)(KERNEL_ADDR + kernel_size), 0,
+                   (size_t)(wipe_end - KERNEL_ADDR - kernel_size));
+    }
 
+    text(3, "switching page tables", 0x00AAAAAA);
     install_page_tables();
     load_gdt();
+    mark(8);                            /* proves image and framebuffer
+                                         * survived the CR3 switch       */
 
     __asm__ volatile(
         "movq %[stack], %%rsp\n\t"

@@ -524,23 +524,30 @@ void usb_hotplug_poll(void) {
 }
 
 void kernel_main(BOOT_INFO *info) {
+    /* the splash first, so the very first stage is on screen even if
+     * the serial port below swallows the boot */
+    if (info)
+        inbv_start(info->fb_addr, info->width, info->height, info->pitch, info->bpp);
+    inbv_mark(1);
+
     serial_init();
 
     log_info("Xeno: boot");
-    if (info)
-        inbv_start(info->fb_addr, info->width, info->height, info->pitch, info->bpp);
+    inbv_mark(2);
     task_init();
 
 
     log_progress_start("IDT setup");
     idt_init();
     log_progress_ok("IDT ready");
+    inbv_mark(3);
 
 
     log_progress_start("PIC setup");
     pic_init();
     serial_enable_irq();
     log_progress_ok("PIC ready");
+    inbv_mark(4);
 
 
     log_progress_start("PIT setup");
@@ -553,8 +560,10 @@ void kernel_main(BOOT_INFO *info) {
         kprintf("  pit ticks: %u -> %u\n", (unsigned)t0, (unsigned)t1);
     }
     log_progress_ok("PIT ready");
+    inbv_mark(5);                       /* from here the bar moves */
 
     ps2_init();
+    inbv_mark(6);
 
 
     int tty_mode = !info || !info->fb_addr || !info->width || !info->height
@@ -576,6 +585,7 @@ void kernel_main(BOOT_INFO *info) {
             log_progress_ok("video ready");
         }
     }
+    inbv_mark(7);
 
     if (tty_mode) {
         log_info("TTY mode: no framebuffer, console on serial");
@@ -596,9 +606,11 @@ void kernel_main(BOOT_INFO *info) {
     }
 
 
+    inbv_mark(8);
     log_info("PCI scan");
     pci_scan();
     log_ok("PCI scan done");
+    inbv_mark(9);
 
     log_progress_start("ACPI tables");
     {
@@ -608,6 +620,7 @@ void kernel_main(BOOT_INFO *info) {
                                arc == -1 ? "RSDP not found"
                                : arc == -2 ? "FADT not found" : "no PM1a_CNT");
     }
+    inbv_mark(10);
 
 
     log_progress_start("xHCI init");
@@ -653,8 +666,10 @@ void kernel_main(BOOT_INFO *info) {
 
     if (!xhci_hid_ready()) log_info("no USB keyboard (PS/2 only)");
     if (!xhci_mouse_ready()) log_info("no USB mouse (PS/2 AUX only)");
+    inbv_mark(11);
 
 shell:
+    inbv_mark(12);
 
 
     console_printf("\n");
@@ -696,6 +711,7 @@ shell:
 
     vfs_init();
     log_ok("VFS ready (ramfs at /tmp)");
+    inbv_mark(13);
 
     if (fat32_mounted()) auth_init();
 
@@ -713,6 +729,7 @@ shell:
         xdrv_loaded += xdrv_autoload("/XKE/SYSX/DRIVERS");
         kprintf("[xdrv] autoload: %d loaded\n", xdrv_loaded);
     }
+    inbv_mark(14);
 
     inbv_stop();
     if (info && info->width && info->height && fat32_mounted())

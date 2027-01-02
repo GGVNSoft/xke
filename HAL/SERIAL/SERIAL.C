@@ -30,9 +30,22 @@ void serial_mirror_to_console(int enable) { mirror = enable; }
 
 static int tx_ready(void) { return inb(COM1 + 5) & 0x20; }
 
+/* A machine whose COM1 is absent or stuck must not stop the boot: the
+ * wait is bounded, and a port that never reports ready is latched as
+ * dead so the log drops characters instead of hanging in the kernel's
+ * first line, long before the timer starts moving the boot bar. */
+static int uart_dead;
+
+static void wait_tx(void) {
+    if (uart_dead) return;
+    for (u32 i = 0; i < 20000000; i++)
+        if (tx_ready()) return;
+    uart_dead = 1;
+}
+
 void serial_putc_raw(char c) {
-    while (!tx_ready()) { }
-    outb(COM1, (u8)c);
+    wait_tx();
+    if (!uart_dead) outb(COM1, (u8)c);
 }
 
 int serial_in_mirror(void) { return mirroring; }

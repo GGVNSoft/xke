@@ -42,3 +42,21 @@ void inbv_stop(void) {
     active = 0;
     video_set_hold(0);
 }
+
+/* One yellow square per stage, top left of the untouched boot screen.
+ * The bar only moves once the timer runs, so on a machine that dies
+ * before that the squares are the only trace of the last live stage. */
+void inbv_mark(u32 n) {
+    if (!active || !fb || n == 0 || n > 32) return;
+    u32 side = sh < sw ? sh : sw;
+    u32 s = side / 40;
+    if (s < 4) s = 4;
+    if (s > 24) s = 24;
+    u32 x = 8 + (n - 1) * (s + 6);
+    u32 y = 8;
+    if (x + s >= sw || y + s >= sh) return;
+    volatile u32 *p = (volatile u32 *)fb;
+    for (u32 yy = 0; yy < s; yy++)
+        for (u32 xx = 0; xx < s; xx++)
+            p[(u64)(y + yy) * (spitch / 4) + x + xx] = 0x00FFFF00u;
+}
